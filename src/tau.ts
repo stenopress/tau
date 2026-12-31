@@ -1,3 +1,4 @@
+import { TemplateBindings } from "./tau_bindings.ts";
 import { type Node, TauParser } from "./tau_parser.ts";
 import { TauError } from "./tau_error.ts";
 import { errorMessage, hasControlCharacters, utf8ByteLength } from "./text.ts";
@@ -89,7 +90,7 @@ interface RenderState {
   limits: TauLimits;
   depth: number;
   iterations: number;
-  outputBytes: number;
+  outputBytes: WeakMap<string[], number>;
   includeStack: string[];
   componentStack: string[];
 }
@@ -172,31 +173,26 @@ export function escapeHtml(val: unknown): string {
     .replace(/'/g, "&#39;");
 }
 
-const EMPTY_LOCALS: ReadonlySet<string> = new Set();
-
-/** Shared across one compileToFunction call to name child-content buffers uniquely. */
+/** Shared across one compileToFunction call to name bindings and buffers uniquely. */
 interface CompileState {
   nextId: number;
 }
 
 function compileNodes(
   nodes: Node[],
-  locals: ReadonlySet<string> = EMPTY_LOCALS,
+  locals?: TemplateBindings,
   target = "html",
   state: CompileState = { nextId: 0 },
 ): string {
   let code = "";
   // Mutated by "let" nodes so bindings are visible to later siblings only.
-  let currentLocals = locals;
+  const currentLocals = new TemplateBindings(state.nextId++, locals);
   for (const node of nodes) {
     if (node.type === "text") {
       code += `helpers.append(${target}, ${JSON.stringify(node.value)}, false);\n`;
     } else if (node.type === "let") {
       const value = compileExpression(node.expression!, currentLocals);
-      code += `const ${node.letName} = ${value};\n`;
-      const nextLocals = new Set(currentLocals);
-      nextLocals.add(node.letName!);
-      currentLocals = nextLocals;
+      code += `const ${currentLocals.bind(node.letName!)} = ${value};\n`;
     } else if (node.type === "expression" || node.type === "html") {
       let expr = compileExpression(node.expression!, currentLocals);
       for (const filter of node.filters || []) {
@@ -221,15 +217,15 @@ function compileNodes(
       } else code += "\n";
     } else if (node.type === "each") {
       const array = compileExpression(node.array!, currentLocals);
-      const loopLocals = new Set(currentLocals);
-      loopLocals.add(node.item!);
-      if (node.indexVar) loopLocals.add(node.indexVar);
+      const loopLocals = new TemplateBindings(state.nextId++, currentLocals);
+      const item = loopLocals.bind(node.item!);
+      const index = node.indexVar && loopLocals.bind(node.indexVar);
       const hasElse = (node.alternate?.length ?? 0) > 0;
       code += `{\nconst __tauIterable = ${array};\n`;
       if (hasElse) code += `let __tauHadItems = false;\n`;
       code += `if (helpers.isIterable(__tauIterable)) {\n`;
-      if (node.indexVar) code += `  let ${node.indexVar} = 0;\n`;
-      code += `  for (const ${node.item} of __tauIterable) {\n${
+      if (index) code += `  let ${index} = 0;\n`;
+      code += `  for (const ${item} of __tauIterable) {\n${
         hasElse ? "    __tauHadItems = true;\n" : ""
       }    helpers.countIteration();\n${compileNodes(
         node.consequent || [],
@@ -237,7 +233,7 @@ function compileNodes(
         target,
         state,
       )}`;
-      if (node.indexVar) code += `    ${node.indexVar}++;\n`;
+      if (index) code += `    ${index}++;\n`;
       code += `  }\n}\n`;
       if (hasElse) {
         code += `if (!__tauHadItems) {\n${compileNodes(
@@ -255,12 +251,12 @@ function compileNodes(
       });
       if (node.consequent && node.consequent.length > 0) {
         const childTarget = `__tauChildren${state.nextId++}`;
-        code += `const ${childTarget} = [];\n${compileNodes(
+        code += `const ${childTarget} = [];\n{\n${compileNodes(
           node.consequent,
           currentLocals,
           childTarget,
           state,
-        )}`;
+        )}}\n`;
         propsEntries.push(`children: ${childTarget}.join("")`);
       }
       if (node.slots && Object.keys(node.slots).length > 0) {
@@ -286,20 +282,26 @@ function compileNodes(
   return code;
 }
 
+function withFilePath(error: TauError, filePath?: string): TauError {
+  if (error.filePath || !filePath) return error;
+  return new TauError(error.code, error.message, { filePath }, { cause: error });
+}
+
 /** Compiles a template; use render() to supply resource-limited helpers automatically. */
 export function compileToFunction(template: string, filePath?: string): CompiledTemplateFn {
-  const body = compileNodes(new TauParser(template, filePath).parseBlock());
   try {
+    const body = compileNodes(new TauParser(template, filePath).parseBlock());
     return new AsyncFunction(
       "context",
       "helpers",
       `const html = [];\n${body}\nreturn html.join("");`,
     ) as unknown as CompiledTemplateFn;
   } catch (err) {
+    if (err instanceof TauError) throw withFilePath(err, filePath);
     throw new TauError(
       "TAU_UNSAFE_EXPRESSION",
       "Failed to compile Tau template expression.",
-      {},
+      { filePath },
       { cause: err },
     );
   }
@@ -385,13 +387,14 @@ async function renderWithCompiledTemplate(
     },
     append: (target: string[], value: unknown, escape: boolean) => {
       const output = escape ? escapeHtml(value) : String(value ?? "");
-      state.outputBytes += utf8ByteLength(output);
-      if (state.outputBytes > state.limits.maxOutputBytes) {
+      const bytes = (state.outputBytes.get(target) ?? 0) + utf8ByteLength(output);
+      if (bytes > state.limits.maxOutputBytes) {
         throw new TauError(
           "TAU_LIMIT_OUTPUT",
           `Tau output exceeds the limit of ${state.limits.maxOutputBytes} bytes.`,
         );
       }
+      state.outputBytes.set(target, bytes);
       target.push(output);
     },
     get: (obj: unknown, key: unknown, optional: boolean) => {
@@ -444,7 +447,7 @@ async function renderWithCompiledTemplate(
           componentFnCache,
           state,
         );
-        target.push(output);
+        helpers.append(target, output, false);
         return output;
       } finally {
         state.includeStack.pop();
@@ -473,9 +476,10 @@ async function renderWithCompiledTemplate(
       }
       assertTemplateSize(componentTemplate, state.limits);
 
+      const filePath = `<${name}>`;
       let componentRenderFn = componentFnCache.get(componentTemplate);
       if (!componentRenderFn) {
-        componentRenderFn = getCompiledTemplate(componentTemplate, options.filePath);
+        componentRenderFn = getCompiledTemplate(componentTemplate, filePath);
         componentFnCache.set(componentTemplate, componentRenderFn);
       }
 
@@ -492,6 +496,7 @@ async function renderWithCompiledTemplate(
           {
             ...options,
             template: componentTemplate,
+            filePath,
             context: {
               ...globals,
               globals,
@@ -504,7 +509,7 @@ async function renderWithCompiledTemplate(
           componentFnCache,
           state,
         );
-        target.push(output);
+        helpers.append(target, output, false);
         return output;
       } finally {
         state.componentStack.pop();
@@ -513,20 +518,18 @@ async function renderWithCompiledTemplate(
   };
 
   try {
-    try {
-      return await renderFn(
-        options.functions ? { ...options.context, ...options.functions } : options.context,
-        helpers,
-      );
-    } catch (error) {
-      if (error instanceof TauError) throw error;
-      throw new TauError(
-        "TAU_RENDER_FAILED",
-        `Tau rendering failed: ${errorMessage(error)}`,
-        { filePath: options.filePath },
-        { cause: error },
-      );
-    }
+    return await renderFn(
+      options.functions ? { ...options.context, ...options.functions } : options.context,
+      helpers,
+    );
+  } catch (error) {
+    if (error instanceof TauError) throw withFilePath(error, options.filePath);
+    throw new TauError(
+      "TAU_RENDER_FAILED",
+      `Tau rendering failed: ${errorMessage(error)}`,
+      { filePath: options.filePath },
+      { cause: error },
+    );
   } finally {
     state.depth--;
   }
@@ -568,7 +571,7 @@ export async function render(
       limits,
       depth: 0,
       iterations: 0,
-      outputBytes: 0,
+      outputBytes: new WeakMap(),
       includeStack: [],
       componentStack: [],
     },

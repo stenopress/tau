@@ -3,6 +3,52 @@ import { filters, render } from "./tau.ts";
 import { formatTauError, TauError } from "./tau_error.ts";
 
 export function registerTauTests(): void {
+  Deno.test("tau: sibling children can reuse a caller binding", async () => {
+    const output = await render({
+      template: `{#let x = 0}<Card>{#let x = x + 1}{x}</Card><Card>{#let x = x + 2}{x}</Card>{x}`,
+      context: {},
+      components: { Card: "{@children}" },
+    });
+    assertEquals(output, "120");
+  });
+
+  Deno.test("tau: nested errors identify the failing component", async () => {
+    for (const [template, code] of [
+      ["{#if x}", "TAU_PARSE_UNCLOSED_BLOCK"],
+      ["{helpers}", "TAU_UNSAFE_EXPRESSION"],
+      ["{missing.value}", "TAU_RENDER_FAILED"],
+      ["{x | unknown}", "TAU_UNKNOWN_FILTER"],
+    ]) {
+      const error = await assertRejects(
+        () =>
+          render({
+            template: "<Card />",
+            filePath: "layout.html",
+            context: {},
+            components: { Card: "<Label />", Label: template },
+          }),
+        TauError,
+      );
+      assertEquals(error.code, code);
+      assertEquals(error.filePath, "<Label>");
+    }
+  });
+
+  Deno.test("tau: nested output counts UTF-8 bytes once per buffer", async () => {
+    const options = {
+      template: `<Card>{#slot header}é{/slot}<Label>12</Label></Card>{@include "end"}`,
+      context: {},
+      components: { Card: "{@slot header}{@children}", Label: "{@children}{@children}" },
+      includeResolver: () => "5678",
+    };
+    assertEquals(await render({ ...options, limits: { maxOutputBytes: 10 } }), "é12125678");
+    const error = await assertRejects(
+      () => render({ ...options, limits: { maxOutputBytes: 9 } }),
+      TauError,
+    );
+    assertEquals(error.code, "TAU_LIMIT_OUTPUT");
+  });
+
   Deno.test("tau: named slots have independent bindings and nested component scope", async () => {
     assertEquals(
       await render({
@@ -54,7 +100,7 @@ export function registerTauTests(): void {
           render({
             template: `<Card>{#slot header}{#each items as item}{item}{/each}{/slot}</Card>`,
             context: { items: ["a", "b"] },
-            components: { Card: "{@slot header}" },
+            components: { Card: "" },
             limits,
           }),
         TauError,
@@ -353,15 +399,22 @@ export function registerTauTests(): void {
     );
   });
 
-  Deno.test("tau: each-block loop variables can shadow a blocked name", async () => {
-    // Real for-of bindings shadow the blocklist, matching the old
-    // with()-based scoping rules.
+  Deno.test("tau: loop bindings leave renderer variables accessible", async () => {
     const output = await render({
-      template: `{#each items as context}{context}{/each}`,
-      context: { items: ["a", "b"] },
+      template: `{#each items as context, helpers}{context}{helpers}{title}{/each}{#each items as html}{html}{/each}`,
+      context: { items: ["a", "b"], title: "!" },
       components: {},
     });
-    assertEquals(output, "ab");
+    assertEquals(output, "a0!b1!ab");
+  });
+
+  Deno.test("tau: let bindings leave renderer variables accessible", async () => {
+    const output = await render({
+      template: `{#let html = title}{#let helpers = html}{#let context = helpers}{context | upper}{items[0]}`,
+      context: { title: "a", items: ["b"] },
+      components: {},
+    });
+    assertEquals(output, "Ab");
   });
 
   Deno.test("tau: rejects code-generating and mutating expressions", async () => {
