@@ -1,3 +1,4 @@
+import { TemplateBindings } from "./tau_bindings.ts";
 import { TauError } from "./tau_error.ts";
 
 /**
@@ -538,7 +539,10 @@ function emitExpr(node: TauExprNode, locals: ReadonlySet<string>): string {
     case "Literal":
       return node.value === undefined ? "undefined" : JSON.stringify(node.value);
     case "Identifier": {
-      if (locals.has(node.name)) return node.name;
+      if (locals instanceof TemplateBindings) {
+        const local = locals.resolve(node.name);
+        if (local) return local;
+      } else if (locals.has(node.name)) return node.name;
       if (BLOCKED_EXPRESSION_NAMES.has(node.name)) {
         throw new TauError(
           "TAU_UNSAFE_EXPRESSION",
